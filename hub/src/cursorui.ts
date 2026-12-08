@@ -560,14 +560,40 @@ export class CursorUI {
       if (now !== before) break;
     }
     await sleep(500);
+    return this.panelComposer(page);
+  }
+
+  private panelComposer(page: Page) {
+    return page.eval<string | undefined>(`() => document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id") || undefined`);
+  }
+
+  private async sentChat(page: Page, draft: string | undefined): Promise<string | undefined> {
+    const hasMessages = (id: string) => {
+      try {
+        const r = cursorDb()
+          .prepare(`SELECT json_array_length(json_extract(value,'$.fullConversationHeadersOnly')) n FROM cursorDiskKV WHERE key = ?`)
+          .get(`composerData:${id}`) as { n?: number } | undefined;
+        return (r?.n || 0) > 0;
+      } catch {
+        return false;
+      }
+    };
+    for (let t = 0; t < 60; t++) {
+      await sleep(100);
+      const id = await this.panelComposer(page).catch(() => undefined);
+      if (id && hasMessages(id)) return id;
+    }
+    // Older builds keep the draft's id once it has a message, but the database can lag behind.
+    return draft;
   }
 
   async send(windowId: string, chat: string | undefined, text: string, images: Array<{ data: string; mimeType?: string }> = []) {
     const started = Date.now();
     const page = this.page(windowId);
     let cid: string | undefined;
+    let draft: string | undefined;
     if (chat) cid = await this.select(windowId, chat);
-    else await this.newChat(windowId);
+    else draft = await this.newChat(windowId);
     // Sending while the agent runs puts the message in Cursor's queue; report which entry it became
     // so the phone can track it by id instead of guessing from the text.
     const busy = await page.eval<boolean>(`() => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .composer-button-area .codicon-debug-stop")].some(e => e.getBoundingClientRect().width > 0)`);
@@ -619,8 +645,10 @@ export class CursorUI {
       await sleep(100);
       queued = desktopQueue(cid).find((q) => !queuedBefore.has(q.id))?.id;
     }
+    // A new agent starts as an empty draft; sending turns it into a different chat, so wait for
+    // the panel to show one that holds the message instead of reporting the draft.
+    if (!cid) cid = await this.sentChat(page, draft);
     log.info(`desktop send took ${Date.now() - started}ms${queued ? " (queued)" : ""}`);
-    if (!cid) await sleep(150);
     return { ok: true, queued, composerId: cid ?? (await this.select(windowId, chat || (await this.selectedTitle(page)) || "").catch(() => undefined)) };
   }
 
