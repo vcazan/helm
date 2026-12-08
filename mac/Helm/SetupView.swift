@@ -239,6 +239,12 @@ struct SetupView: View {
                                 .font(.inter(12.5)).foregroundStyle(BUI.orange)
                             Button("Try again") { Task { await cursor.restart() } }.buttonStyle(.bui(.accent, .md))
                         }
+                    case .needsPermission:
+                        VStack(spacing: 10) {
+                            Button("Allow in Settings") { cursor.requestPermission() }.buttonStyle(.bui(.accent, .md))
+                            Text("This Cursor build blocks Helm's connection until Helm turns that check off. Allow Helm under App Management and Cursor reopens on its own.")
+                                .font(.inter(12)).foregroundStyle(BUI.ink3).multilineTextAlignment(.center)
+                        }
                     case .notInstalled:
                         Text("Install Cursor first.").font(.inter(13)).foregroundStyle(BUI.ink2)
                     }

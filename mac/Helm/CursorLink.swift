@@ -9,7 +9,7 @@ final class CursorLink {
     nonisolated static let bundleID = "com.todesktop.230313mzl4w4u92"
     nonisolated static let cdpPort = 9222
 
-    enum State: Equatable { case notInstalled, notRunning, needsRestart, connected, restarting, quitBlocked }
+    enum State: Equatable { case notInstalled, notRunning, needsRestart, connected, restarting, quitBlocked, needsPermission }
 
     private(set) var state: State = .notRunning
     private var observers: [NSObjectProtocol] = []
@@ -35,7 +35,7 @@ final class CursorLink {
         if appURL == nil { next = .notInstalled }
         else if await cdpUp() { next = .connected }
         else if running.isEmpty { next = .notRunning }
-        else { next = state == .quitBlocked ? .quitBlocked : .needsRestart }
+        else { next = state == .quitBlocked || state == .needsPermission ? state : .needsRestart }
         if next != state { state = next }
     }
 
@@ -56,7 +56,7 @@ final class CursorLink {
 
     /// Opens Cursor with the debugging port on, or brings it forward when it already has it.
     func open() async {
-        guard let url = appURL else { return }
+        guard let url = appURL, await unlock() else { return }
         let config = NSWorkspace.OpenConfiguration()
         config.arguments = ["--remote-debugging-port=\(Self.cdpPort)"]
         config.activates = true
@@ -71,6 +71,7 @@ final class CursorLink {
 
     /// Quits Cursor like ⌘Q (it still asks about unsaved work) and reopens it so Helm can see its chats.
     func restart() async {
+        guard await unlock() else { return }
         state = .restarting
         running.forEach { $0.terminate() }
         for _ in 0..<60 where !running.isEmpty {
@@ -82,6 +83,39 @@ final class CursorLink {
         }
         try? await Task.sleep(for: .milliseconds(600))
         await open()
+    }
+
+    /// Release builds of Cursor quit when started with the debugging port; the hub turns that check
+    /// off (again after each update). False only when macOS won't let Helm change Cursor's files.
+    private func unlock() async -> Bool {
+        if await Self.unlockAllowed() { return true }
+        state = .needsPermission
+        return false
+    }
+
+    nonisolated private static func unlockAllowed() async -> Bool {
+        let node = Bundle.main.bundleURL.appending(path: "Contents/Helpers/node")
+        guard let hub = Bundle.main.resourceURL?.appending(path: "hub") else { return true }
+        let (_, out) = await Hub.run(node, ["--disable-warning=ExperimentalWarning", hub.appending(path: "src/main.ts").path, "unlock-cursor"], cwd: hub, timeout: 20)
+        return !out.contains("\"denied\"")
+    }
+
+    /// Opens App Management settings and reopens Cursor as soon as Helm is allowed to change it.
+    func requestPermission() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AppBundles") {
+            NSWorkspace.shared.open(url)
+        }
+        Task {
+            for _ in 0..<90 {
+                try? await Task.sleep(for: .seconds(2))
+                guard state == .needsPermission else { return }
+                if await Self.unlockAllowed() {
+                    state = .needsRestart
+                    if running.isEmpty { await open() } else { await restart() }
+                    return
+                }
+            }
+        }
     }
 
     private func cdpUp() async -> Bool {

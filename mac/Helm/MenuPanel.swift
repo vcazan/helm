@@ -117,6 +117,10 @@ struct MenuPanel: View {
             out.append(Issue(id: "cursor", tone: .orange, symbol: "hand.raised", title: "Cursor didn't quit",
                              detail: "It may be asking you to save something. Answer it, then try again.",
                              action: "Try again") { Task { await cursor.restart() } })
+        case .needsPermission:
+            out.append(Issue(id: "cursor", tone: .orange, symbol: "lock.shield", title: "Let Helm update Cursor",
+                             detail: "This Cursor build blocks the connection Helm uses until Helm turns that check off. Allow Helm under App Management; Cursor reopens on its own.",
+                             action: "Open Settings") { cursor.requestPermission() })
         default: break
         }
         if let s = hub.status, s.tailscale.ip == nil {
@@ -161,6 +165,7 @@ struct MenuPanel: View {
         case .notInstalled: return "Not installed"
         case .restarting: return "Reopening…"
         case .needsRestart, .quitBlocked: return "Not connected"
+        case .needsPermission: return "Needs permission"
         }
     }
 

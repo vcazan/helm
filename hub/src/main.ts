@@ -111,8 +111,15 @@ async function main() {
     return;
   }
 
+  if (cmd === "unlock-cursor") {
+    const { unlockCursor } = await import("./cursorunlock.ts");
+    const r = unlockCursor();
+    console.log(JSON.stringify(r));
+    process.exit(r.state === "denied" || r.state === "failed" ? 2 : 0);
+  }
+
   if (cmd !== "start") {
-    console.log("usage: helm [start|pair|login|status]");
+    console.log("usage: helm [start|pair|login|status|unlock-cursor]");
     process.exit(1);
   }
 
