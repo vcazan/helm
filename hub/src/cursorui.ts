@@ -581,6 +581,19 @@ export class CursorUI {
           d.setAllComposersData("allComposers", c => c.composerId === id, { isArchived: false, lastUpdatedAt: Date.now() });
           return head()?.isArchived ? "unchanged" : "ok";
         }
+        // The Agents window renders the open chat from its own agent list; removing a chat under it
+        // through the IDE's calls crashes its panel. Do what its own "Delete old chats" does.
+        if (g?.agents && (op === "archive" || op === "delete")) {
+          try { s.composerService.cancelChat(id); } catch {}
+          if (active === id) {
+            g.active.setActiveAgentId(undefined);
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          if (op === "archive") await g.agents.archiveAgent(id);
+          else await g.agents.hardDeleteAgents([id]);
+          if (active === id) await leave();
+          return op === "archive" ? (head()?.isArchived ? "ok" : "unchanged") : "deleting";
+        }
         if (op === "archive") {
           try { s.composerService.cancelChat(id); } catch {}
           d.setAllComposersData("allComposers", c => c.composerId === id, { isArchived: true, lastUpdatedAt: Date.now() });
@@ -654,7 +667,7 @@ export class CursorUI {
     return page.eval<string | undefined>(`() => document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id") || undefined`);
   }
 
-  private async sentChat(page: Page, draft: string | undefined, agentWindow = false): Promise<string | undefined> {
+  private async sentChat(page: Page, draft: string | undefined): Promise<string | undefined> {
     const hasMessages = (id: string) => {
       try {
         const r = cursorDb()
@@ -667,7 +680,7 @@ export class CursorUI {
     };
     for (let t = 0; t < 60; t++) {
       await sleep(100);
-      const id = await (agentWindow ? page.eval<string | undefined>(glass.ACTIVE) : this.panelComposer(page)).catch(() => undefined);
+      const id = await this.panelComposer(page).catch(() => undefined);
       if (id && hasMessages(id)) return id;
     }
     // Older builds keep the draft's id once it has a message, but the database can lag behind.
@@ -680,6 +693,7 @@ export class CursorUI {
     const agentWindow = this.isAgentWindow(windowId);
     let cid: string | undefined;
     let draft: string | undefined;
+    const known = agentWindow && !chat ? await page.eval<string[]>(glass.KNOWN_IDS) : [];
     if (chat) cid = await this.select(windowId, chat);
     else draft = await this.newChat(windowId);
     // Sending while the agent runs puts the message in Cursor's queue; report which entry it became
@@ -740,9 +754,9 @@ export class CursorUI {
     }
     // A new agent starts as an empty draft; sending turns it into a different chat, so wait for
     // the panel to show one that holds the message instead of reporting the draft.
-    if (!cid) cid = await this.sentChat(page, draft, agentWindow);
+    if (!cid) cid = agentWindow ? await glass.sentChat(page, known, text) : await this.sentChat(page, draft);
     log.info(`desktop send took ${Date.now() - started}ms${queued ? " (queued)" : ""}`);
-    if (!cid && agentWindow) cid = await page.eval<string | undefined>(glass.ACTIVE);
+    if (agentWindow) return { ok: true, queued, composerId: cid };
     return { ok: true, queued, composerId: cid ?? (await this.select(windowId, chat || (await this.selectedTitle(page)) || "").catch(() => undefined)) };
   }
 

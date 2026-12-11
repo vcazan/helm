@@ -178,12 +178,39 @@ export async function newChat(page: GlassPage, path: string): Promise<void> {
     path,
   );
   if (!ok) throw new Error("Helm can't reach the Agents window's controls yet. Try again in a moment.");
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 80; i++) {
     await sleep(100);
     const now = await page.eval<string | undefined>(ACTIVE);
-    if (now !== before && (await page.eval<boolean>(`() => !!(${INPUT})`))) break;
+    if ((now !== before || i > 10) && (await page.eval<boolean>(`() => !!(${INPUT})`))) break;
   }
   await sleep(300);
+}
+
+/** Every chat id Cursor knows, so a new chat can be told apart from older ones. */
+export const KNOWN_IDS = `() => (window.__helmSvc?.composerDataService.allComposersData.allComposers || []).map(h => h.composerId)`;
+
+/**
+ * The chat a send from the new-agent screen created. The active id can still name an older chat
+ * there, so only a chat that wasn't in `known` before the send counts.
+ */
+export async function sentChat(page: GlassPage, known: string[], text: string): Promise<string | undefined> {
+  for (let t = 0; t < 100; t++) {
+    const id = await page.eval<string | undefined>(
+      `(known, text) => {
+        const old = new Set(known);
+        const fresh = (window.__helmSvc?.composerDataService.allComposersData.allComposers || [])
+          .filter(h => h.type === "head" && !old.has(h.composerId) && !h.subagentInfo && !h.isBestOfNSubcomposer);
+        const active = window.__helmGlass?.active.getActiveAgentId();
+        const said = (h) => (h.text || h.richText || h.name || "").includes(text.slice(0, 12));
+        return (fresh.find(h => h.composerId === active) || fresh.find(said) || (fresh.length === 1 ? fresh[0] : undefined))?.composerId;
+      }`,
+      known,
+      text,
+    );
+    if (id) return id;
+    await sleep(100);
+  }
+  return undefined;
 }
 
 export const glassInput = INPUT;
