@@ -14,15 +14,15 @@ export const IS_GLASS = `() => !document.querySelector("#workbench\\\\.parts\\\\
 
 /** Parks the Agents window's own services on `window.__helmGlass`. Needs `window.__helmSvc`. */
 const SERVICES = `(() => {
-  if (window.__helmGlass?.order) return window.__helmGlass;
+  if (window.__helmGlass?.agents) return window.__helmGlass;
   const is = window.__helmSvc?.instantiationService;
   if (!is) return undefined;
   const get = (name) => { for (let c = is; c; c = c._parent) for (const [k, v] of c._services._entries) if (String(k) === name) return v; };
-  const active = get("glassActiveAgentService"), commands = get("commandService"), order = get("glassSidebarAgentOrderService");
+  const active = get("glassActiveAgentService"), commands = get("commandService"), order = get("glassSidebarAgentOrderService"), agents = get("agentRepositoryService");
   if (!active?.getActiveAgentId || !commands?.executeCommand) return undefined;
   // Cursor only loads its most recent chat headers; the sidebar lists the rest from elsewhere.
   try { window.__helmSvc.composerDataService.ensureAllComposerHeadersLoaded?.(); } catch {}
-  return (window.__helmGlass = { active, commands, order });
+  return (window.__helmGlass = { active, commands, order, agents });
 })()`;
 
 /** Where the open chat's input, approvals, queue and question card live. */
@@ -55,27 +55,48 @@ export const READ_GLASS = `() => {
   const now = Date.now();
   const age = (t) => { const x = (now - t) / 1000; return !t ? "" : x < 60 ? "now" : x < 3600 ? Math.floor(x / 60) + "m" : x < 86400 ? Math.floor(x / 3600) + "h" : x < 604800 ? Math.floor(x / 86400) + "d" : Math.floor(x / 604800) + "w"; };
   const stop = [...document.querySelectorAll("button[aria-label='Stop generation']")].find(visible);
-  let shown;
-  try { const ids = g.order?.getVisibleAgentIds?.(); if (Array.isArray(ids) && ids.length) shown = new Set(ids); } catch {}
-  const heads = (s.composerDataService.allComposersData.allComposers || [])
-    .filter(h => h && h.type === "head" && !h.isBestOfNSubcomposer && !h.subagentInfo && (h.name || "").trim() && (h.isArchived || !shown || shown.has(h.composerId)))
-    .sort((a, b) => (b.lastUpdatedAt || b.createdAt || 0) - (a.lastUpdatedAt || a.createdAt || 0));
+  // The sidebar lists the Agents window's own agent records, which can hold chats the composer
+  // store lacks and know where worktree chats came from; the store fills in what they leave out.
+  const val = (x) => x && typeof x === "object" && "_value" in x ? x._value : x;
+  const store = new Map((s.composerDataService.allComposersData.allComposers || []).filter(h => h && h.type === "head").map(h => [h.composerId, h]));
+  const record = (id) => {
+    let a;
+    try { a = g.agents?.getAgentHeader?.(id); } catch {}
+    const h = store.get(id);
+    if ((!a && !h) || val(a?.subagentParentId) || h?.subagentInfo || h?.isBestOfNSubcomposer) return undefined;
+    const name = String(val(a?.name) ?? h?.name ?? "").trim();
+    if (!name) return undefined;
+    const loc = val(a?.location);
+    const path = (loc?.type === "worktree" && (loc.sourceRepoRootPath || loc.worktreePath)) || val(a?.environment)?.uri?.fsPath || h?.workspaceIdentifier?.uri?.fsPath || "";
+    return {
+      id, name, path,
+      archived: !!(val(a?.isArchived) ?? h?.isArchived),
+      at: val(a?.lastUpdatedAt) || h?.lastUpdatedAt || a?.createdAt || h?.createdAt || 0,
+      unfinished: a?.unfinishedRunAt ?? h?.unfinishedRunAt,
+      blocking: !!(val(a?.hasPendingInteraction) || val(a?.status) === "needs_attention" || h?.hasBlockingPendingActions),
+      unread: !!(val(a?.hasUnreadMessages) ?? h?.hasUnreadMessages),
+    };
+  };
+  let ids;
+  try { const v = g.order?.getVisibleAgentIds?.(); if (Array.isArray(v) && v.length) ids = v.filter(id => !String(id).startsWith("bc-")); } catch {}
+  const shown = ids ? ids.map(record).filter(r => r && !r.archived) : [];
+  const archivedIds = [...store.values()].filter(h => h.isArchived).map(h => h.composerId);
+  const rest = (ids ? archivedIds : [...store.keys()]).map(record).filter(r => r && (r.archived || !ids));
+  const records = [...shown, ...rest].sort((a, b) => b.at - a.at);
   const groups = new Map();
-  for (const h of heads) {
-    const path = h.workspaceIdentifier?.uri?.fsPath || "";
-    let grp = groups.get(path);
-    if (!grp) groups.set(path, (grp = { path, name: path ? path.split("/").filter(Boolean).pop() : "No folder", at: 0, chats: [], archived: [], seen: new Set() }));
-    let title = h.name.trim();
-    const at = h.lastUpdatedAt || h.createdAt || 0;
-    if (h.isArchived) { if (grp.archived.length < 40) grp.archived.push({ title, composerId: h.composerId, age: age(at) }); continue; }
+  for (const r of records) {
+    let grp = groups.get(r.path);
+    if (!grp) groups.set(r.path, (grp = { path: r.path, name: r.path ? r.path.split("/").filter(Boolean).pop() : "No folder", at: 0, chats: [], archived: [], seen: new Set() }));
+    if (r.archived) { if (grp.archived.length < 40) grp.archived.push({ title: r.name, composerId: r.id, age: age(r.at) }); continue; }
     if (grp.chats.length >= 400) continue;
     // The phone tells chats apart by title, so number repeats like Finder does.
-    for (let n = 2; grp.seen.has(title); n++) title = h.name.trim() + " (" + n + ")";
+    let title = r.name;
+    for (let n = 2; grp.seen.has(title); n++) title = r.name + " (" + n + ")";
     grp.seen.add(title);
-    grp.at = Math.max(grp.at, at);
-    const running = h.composerId === active ? !!stop : !!h.unfinishedRunAt && now - at < 15 * 60000;
-    const status = h.hasBlockingPendingActions ? "attention" : running ? "working" : h.hasUnreadMessages && now - at < 86400000 ? "done" : "idle";
-    grp.chats.push({ title, age: age(at), status, selected: h.composerId === active, composerId: h.composerId, updatedAt: at });
+    grp.at = Math.max(grp.at, r.at);
+    const running = r.id === active ? !!stop : !!r.unfinished && now - r.at < 15 * 60000;
+    const status = r.blocking ? "attention" : running ? "working" : r.unread && now - r.at < 86400000 ? "done" : "idle";
+    grp.chats.push({ title, age: age(r.at), status, selected: r.id === active, composerId: r.id, updatedAt: r.at });
   }
   const approveSel = "button.ui-shell-tool-call__run-btn, button.ui-shell-tool-call__allowlist-button";
   let approve = [...document.querySelectorAll(approveSel)].find(visible);
