@@ -6,6 +6,7 @@ set -euo pipefail
 
 HUB_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CURSOR_APP="/Applications/Cursor.app"
+[[ -d "$CURSOR_APP" ]] || CURSOR_APP="/Applications/Grok Build.app"
 TS_CLI=""
 for p in /Applications/Tailscale.app/Contents/MacOS/Tailscale /opt/homebrew/bin/tailscale /usr/local/bin/tailscale; do
   [[ -x "$p" ]] && TS_CLI="$p" && break
@@ -48,7 +49,7 @@ else
 fi
 
 mkdir -p "$HOME/.local/bin"
-install -m 755 "$HUB_DIR/scripts/cursor-cdp" "$HOME/.local/bin/cursor-cdp"
+sed "s|^HUB_DIR=.*|HUB_DIR=\"$HUB_DIR\"|" "$HUB_DIR/scripts/cursor-cdp" > "$HOME/.local/bin/cursor-cdp" && chmod 755 "$HOME/.local/bin/cursor-cdp"
 
 # A Dock-friendly launcher: Helm can only drive Cursor windows started with the debugging port.
 APPS="/Applications"; [[ -w "$APPS" ]] || APPS="$HOME/Applications"

@@ -4,7 +4,12 @@ set -euo pipefail
 
 CDP_PORT="${CURSOR_CDP_PORT:-9222}"
 CDP_URL="http://127.0.0.1:${CDP_PORT}/json"
-CURSOR_APP="/Applications/Cursor.app"
+HUB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Fresh installs are named "Grok Build"; installs that updated in place keep "Cursor".
+CURSOR_APP=""
+for app in "/Applications/Cursor.app" "/Applications/Grok Build.app" "$HOME/Applications/Cursor.app" "$HOME/Applications/Grok Build.app"; do
+  [[ -x "${app}/Contents/MacOS/Cursor" ]] && { CURSOR_APP="${app}"; break; }
+done
 CURSOR_BIN="${CURSOR_APP}/Contents/MacOS/Cursor"
 
 cdp_up() {
@@ -15,13 +20,13 @@ cursor_running() {
   osascript -e 'tell application "System Events" to (name of processes) contains "Cursor"' 2>/dev/null | grep -qi true
 }
 
-if [[ ! -x "${CURSOR_BIN}" ]]; then
-  echo "Cursor is not installed at ${CURSOR_APP}" >&2
+if [[ -z "${CURSOR_APP}" ]]; then
+  echo "Cursor isn't installed in /Applications." >&2
   exit 1
 fi
 
 if cdp_up; then
-  open -a Cursor
+  open "${CURSOR_APP}"
   echo "Cursor CDP already listening on port ${CDP_PORT}."
   exit 0
 fi
@@ -37,6 +42,12 @@ EOF
   exit 2
 fi
 
-open -a Cursor --args --remote-debugging-port="${CDP_PORT}" "$@"
+# Release builds refuse the debugging port until Helm turns that check off (again after updates).
+node --disable-warning=ExperimentalWarning "${HUB_DIR}/src/main.ts" unlock-cursor "${CURSOR_APP}" >/dev/null || {
+  echo "Couldn't let Cursor open its debugging port. Allow your terminal under System Settings → Privacy & Security → App Management, then try again." >&2
+  exit 1
+}
+
+open "${CURSOR_APP}" --args --remote-debugging-port="${CDP_PORT}" "$@"
 echo "Launched Cursor with --remote-debugging-port=${CDP_PORT}."
 echo "Verify with: curl -sS ${CDP_URL}"

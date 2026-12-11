@@ -8,8 +8,9 @@ final class CursorLink {
     static let shared = CursorLink()
     nonisolated static let bundleID = "com.todesktop.230313mzl4w4u92"
     nonisolated static let cdpPort = 9222
+    static let releasesURL = URL(string: "https://github.com/vcazan/helm/releases/latest")!
 
-    enum State: Equatable { case notInstalled, notRunning, needsRestart, connected, restarting, quitBlocked, needsPermission }
+    enum State: Equatable { case notInstalled, notRunning, needsRestart, connected, restarting, quitBlocked, needsPermission, unsupported }
 
     private(set) var state: State = .notRunning
     private var observers: [NSObjectProtocol] = []
@@ -35,7 +36,7 @@ final class CursorLink {
         if appURL == nil { next = .notInstalled }
         else if await cdpUp() { next = .connected }
         else if running.isEmpty { next = .notRunning }
-        else { next = state == .quitBlocked || state == .needsPermission ? state : .needsRestart }
+        else { next = [.quitBlocked, .needsPermission, .unsupported].contains(state) ? state : .needsRestart }
         if next != state { state = next }
     }
 
@@ -86,18 +87,29 @@ final class CursorLink {
     }
 
     /// Release builds of Cursor quit when started with the debugging port; the hub turns that check
-    /// off (again after each update). False only when macOS won't let Helm change Cursor's files.
+    /// off (again after each update). False when macOS won't let Helm change Cursor's files, or when
+    /// this Cursor build checks in a way Helm doesn't recognize, since launching would only show
+    /// Cursor's error.
     private func unlock() async -> Bool {
-        if await Self.unlockAllowed() { return true }
-        state = .needsPermission
+        switch await Self.unlock(app: appURL?.path) {
+        case .ok: return true
+        case .denied: state = .needsPermission
+        case .unsupported: state = .unsupported
+        }
         return false
     }
 
-    nonisolated private static func unlockAllowed() async -> Bool {
+    enum UnlockOutcome { case ok, denied, unsupported }
+
+    nonisolated private static func unlock(app: String?) async -> UnlockOutcome {
         let node = Bundle.main.bundleURL.appending(path: "Contents/Helpers/node")
-        guard let hub = Bundle.main.resourceURL?.appending(path: "hub") else { return true }
-        let (_, out) = await Hub.run(node, ["--disable-warning=ExperimentalWarning", hub.appending(path: "src/main.ts").path, "unlock-cursor"], cwd: hub, timeout: 20)
-        return !out.contains("\"denied\"")
+        guard let hub = Bundle.main.resourceURL?.appending(path: "hub") else { return .ok }
+        var args = ["--disable-warning=ExperimentalWarning", hub.appending(path: "src/main.ts").path, "unlock-cursor"]
+        if let app { args.append(app) }
+        let (_, out) = await Hub.run(node, args, cwd: hub, timeout: 20)
+        if out.contains("\"denied\"") { return .denied }
+        if out.contains("\"unsupported\"") { return .unsupported }
+        return .ok
     }
 
     /// Opens App Management settings and reopens Cursor as soon as Helm is allowed to change it.
@@ -109,7 +121,7 @@ final class CursorLink {
             for _ in 0..<90 {
                 try? await Task.sleep(for: .seconds(2))
                 guard state == .needsPermission else { return }
-                if await Self.unlockAllowed() {
+                if await Self.unlock(app: appURL?.path) != .denied {
                     state = .needsRestart
                     if running.isEmpty { await open() } else { await restart() }
                     return

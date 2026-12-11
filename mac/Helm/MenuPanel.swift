@@ -121,6 +121,10 @@ struct MenuPanel: View {
             out.append(Issue(id: "cursor", tone: .orange, symbol: "lock.shield", title: "Let Helm update Cursor",
                              detail: "This Cursor build blocks the connection Helm uses until Helm turns that check off. Allow Helm under App Management; Cursor reopens on its own.",
                              action: "Open Settings") { cursor.requestPermission() })
+        case .unsupported:
+            out.append(Issue(id: "cursor", tone: .orange, symbol: "arrow.down.circle", title: "Helm needs an update",
+                             detail: "This Cursor version blocks the connection Helm uses in a way this copy of Helm doesn't know yet.",
+                             action: "Get it") { NSWorkspace.shared.open(CursorLink.releasesURL) })
         default: break
         }
         if let s = hub.status, s.tailscale.ip == nil {
@@ -166,6 +170,7 @@ struct MenuPanel: View {
         case .restarting: return "Reopening…"
         case .needsRestart, .quitBlocked: return "Not connected"
         case .needsPermission: return "Needs permission"
+        case .unsupported: return "Needs a newer Helm"
         }
     }
 

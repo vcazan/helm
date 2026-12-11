@@ -245,6 +245,12 @@ struct SetupView: View {
                             Text("This Cursor build blocks Helm's connection until Helm turns that check off. Allow Helm under App Management and Cursor reopens on its own.")
                                 .font(.inter(12)).foregroundStyle(BUI.ink3).multilineTextAlignment(.center)
                         }
+                    case .unsupported:
+                        VStack(spacing: 10) {
+                            Button("Get the latest Helm") { NSWorkspace.shared.open(CursorLink.releasesURL) }.buttonStyle(.bui(.accent, .md))
+                            Text("This Cursor version blocks Helm's connection in a way this copy of Helm doesn't know yet. A newer Helm usually fixes it.")
+                                .font(.inter(12)).foregroundStyle(BUI.ink3).multilineTextAlignment(.center)
+                        }
                     case .notInstalled:
                         Text("Install Cursor first.").font(.inter(13)).foregroundStyle(BUI.ink2)
                     }

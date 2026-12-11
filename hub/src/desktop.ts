@@ -5,10 +5,13 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { HOME, WORKSPACE_FILES_DIR } from "./config.ts";
 import type { Workspace } from "./store.ts";
+import { cursorApp } from "./cursorunlock.ts";
 
 const pexec = promisify(execFile);
 const CURSOR_USER = path.join(HOME, "Library/Application Support/Cursor/User/globalStorage");
-const CURSOR_CLI = ["/usr/local/bin/cursor", "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"].find((p) => fs.existsSync(p)) || "cursor";
+const CURSOR_APP = cursorApp();
+const CURSOR_CLI =
+  ["/usr/local/bin/cursor", CURSOR_APP && path.join(CURSOR_APP, "Contents/Resources/app/bin/cursor")].find((p) => p && fs.existsSync(p)) || "cursor";
 
 function uriToPath(uri: string) {
   return uri.startsWith("file://") ? decodeURIComponent(new URL(uri).pathname) : undefined;
@@ -77,7 +80,8 @@ export function openCursorWindows(): string[][] {
 export async function cursorRunning() {
   try {
     const { stdout } = await pexec("ps", ["-axo", "comm"]);
-    return stdout.split("\n").some((l) => l.trim() === "/Applications/Cursor.app/Contents/MacOS/Cursor");
+    const exe = path.join(cursorApp() || "/Applications/Cursor.app", "Contents/MacOS/Cursor");
+    return stdout.split("\n").some((l) => l.trim() === exe);
   } catch {
     return false;
   }

@@ -113,7 +113,7 @@ async function main() {
 
   if (cmd === "unlock-cursor") {
     const { unlockCursor } = await import("./cursorunlock.ts");
-    const r = unlockCursor();
+    const r = unlockCursor(process.argv[3]);
     console.log(JSON.stringify(r));
     process.exit(r.state === "denied" || r.state === "failed" ? 2 : 0);
   }

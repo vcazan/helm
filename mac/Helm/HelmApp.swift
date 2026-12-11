@@ -50,7 +50,7 @@ struct HelmApp: App {
         case .crashed, .conflict, .missingRuntime: return true
         default: break
         }
-        return cursor.state == .needsRestart || cursor.state == .quitBlocked || cursor.state == .needsPermission || hub.status?.cursorLoggedIn == false
+        return cursor.state == .needsRestart || cursor.state == .quitBlocked || cursor.state == .needsPermission || cursor.state == .unsupported || hub.status?.cursorLoggedIn == false
     }
 }
 
