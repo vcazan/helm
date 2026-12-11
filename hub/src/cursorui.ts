@@ -7,6 +7,7 @@ import { bus } from "./store.ts";
 import { log } from "./log.ts";
 import { fromTranscript } from "./mcp.ts";
 import { lineDiff } from "./diff.ts";
+import * as glass from "./glassui.ts";
 
 // Drives the Cursor desktop app over the Chrome DevTools Protocol. Cursor has to be started with
 // --remote-debugging-port (see `cursor-cdp`); everything here degrades to "unavailable" otherwise.
@@ -217,6 +218,7 @@ class Page {
 
 // Runs inside the Cursor window. Keep it self-contained: it is serialised into Runtime.evaluate.
 const READ_STATE = `() => {
+  if ((${glass.IS_GLASS})()) return { glass: true };
   const cells = [...document.querySelectorAll(".agent-sidebar-cell[data-has-hover-actions]")];
   const chats = [];
   for (const c of cells) {
@@ -365,6 +367,7 @@ export class CursorUI {
     this.available = true;
     const seen = new Set<string>();
     const next: DesktopWindow[] = [];
+    const agentWindows: Array<{ t: any; page: Page }> = [];
     for (const t of targets) {
       seen.add(t.id);
       let page = this.pages.get(t.id);
@@ -372,6 +375,10 @@ export class CursorUI {
       page.title = t.title;
       try {
         const s = await page.eval(READ_STATE);
+        if (s?.glass) {
+          agentWindows.push({ t, page });
+          continue;
+        }
         if (!s?.chats) continue;
         if (!s.manageable) page.captureServices().then((ok) => ok && this.nudge());
         const key = (title: string) => `${t.id}\n${title}`;
@@ -384,6 +391,12 @@ export class CursorUI {
         next.push({ id: t.id, title: t.title, workspace: workspaceOf(t.title), ...s });
       } catch {}
     }
+    const taken = new Set(next.map((w) => w.workspace.toLowerCase()));
+    for (const { t, page } of agentWindows) {
+      try {
+        next.push(...(await this.agentWindowProjects(t.id, page, taken)));
+      } catch {}
+    }
     for (const [id, p] of this.pages) {
       if (!seen.has(id)) {
         p.close();
@@ -393,6 +406,53 @@ export class CursorUI {
     this.notifyChanges(this.windows, next);
     this.windows = next;
     this.emit();
+  }
+
+  /** Project folder of each Agents-window project Helm shows, by window id (`<target>~<hash>`). */
+  private agentProjects = new Map<string, string>();
+
+  /**
+   * The Agents window holds every project's chats; the phone gets one window per project, like the
+   * IDE's one window per folder. Projects that already have an IDE window open are left to it.
+   */
+  private async agentWindowProjects(targetId: string, page: Page, taken: Set<string>): Promise<DesktopWindow[]> {
+    const g = await page.eval<glass.GlassState>(glass.READ_GLASS);
+    if (!g?.ready) {
+      page.captureServices().then((ok) => ok && this.nudge());
+      return [];
+    }
+    const groups = g.groups
+      .filter((x) => !taken.has(x.name.toLowerCase()))
+      .sort((a, b) => b.at - a.at)
+      .filter((x, i) => i < 30 || x.chats.some((c) => c.selected));
+    return groups.map((x) => {
+      const id = `${targetId}~${hash(x.path || "none")}`;
+      this.agentProjects.set(id, x.path);
+      for (const c of x.chats) this.composerIds.set(`${id}\n${c.title}`, c.composerId);
+      const open = x.chats.find((c) => c.selected);
+      return {
+        id,
+        title: x.name,
+        workspace: x.name,
+        chats: x.chats as DesktopChat[],
+        archived: x.archived,
+        manageable: true,
+        activeComposerId: open ? g.active : undefined,
+        working: x.chats.some((c) => c.status === "working"),
+        pending: open && g.pending ? { chat: open.title, ...g.pending } : undefined,
+        question: open && g.question ? { chat: open.title, ...g.question } : undefined,
+      };
+    });
+  }
+
+  private isAgentWindow(windowId: string) {
+    return windowId.includes("~");
+  }
+
+  private agentProject(windowId: string) {
+    const p = this.agentProjects.get(windowId);
+    if (p === undefined) throw Object.assign(new Error("That project isn't in the Agents window anymore"), { status: 404 });
+    return p;
   }
 
   private notifyChanges(prev: DesktopWindow[], next: DesktopWindow[]) {
@@ -420,7 +480,7 @@ export class CursorUI {
   }
 
   private page(windowId: string) {
-    const p = this.pages.get(windowId);
+    const p = this.pages.get(windowId.split("~")[0]);
     if (!p) throw Object.assign(new Error("That Cursor window is no longer open"), { status: 404 });
     return p;
   }
@@ -428,6 +488,12 @@ export class CursorUI {
   /** Make `title` the visible chat in its window. Returns its composer id once Cursor has switched. */
   async select(windowId: string, title: string): Promise<string | undefined> {
     const page = this.page(windowId);
+    if (this.isAgentWindow(windowId)) {
+      const id = this.composerIds.get(`${windowId}\n${title}`) || (await glass.findChat(page, this.agentProject(windowId), title));
+      if (!id) throw Object.assign(new Error(`No chat called "${title}" in that project`), { status: 404 });
+      if (!(await glass.openChat(page, id))) throw new Error("The Agents window didn't open that chat");
+      return id;
+    }
     const cell = `(title) => [...document.querySelectorAll(".agent-sidebar-cell[data-has-hover-actions]")].find(c => c.querySelector(".agent-sidebar-cell-text")?.textContent?.trim() === title)`;
     const state = await page.eval<"missing" | "selected" | "other">(`(title) => { const c = (${cell})(title); return !c ? "missing" : c.dataset.selected === "true" ? "selected" : "other"; }`, title);
     if (state === "missing") {
@@ -482,13 +548,17 @@ export class CursorUI {
         const all = () => d.allComposersData.allComposers;
         const head = () => all().find(c => c.composerId === id);
         if (!head()) return "missing";
-        const active = document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id");
+        const g = window.__helmGlass;
+        const active = g ? g.active.getActiveAgentId() : document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id");
         // Like the sidebar: leaving the open chat lands on the next most recent one, or a new agent.
         const leave = async () => {
           if (active !== id) return false;
           const next = all().filter(c => c.composerId !== id && c.type === "head" && !c.isArchived && !c.isBestOfNSubcomposer && !c.subagentInfo && (c.name || "").trim())
             .sort((a, b) => (b.lastUpdatedAt || 0) - (a.lastUpdatedAt || 0))[0];
-          try { await (next ? s.agentLayoutService.openComposer({ type: "local", id: next.composerId }) : s.agentLayoutService.createNewComposer({ source: "sidebar" })); } catch {}
+          try {
+            if (g) await (next ? g.active.setActiveAgentId(next.composerId) : g.commands.executeCommand("glass.newAgent"));
+            else await (next ? s.agentLayoutService.openComposer({ type: "local", id: next.composerId }) : s.agentLayoutService.createNewComposer({ source: "sidebar" }));
+          } catch {}
           return true;
         };
         if (op === "rename") {
@@ -534,6 +604,7 @@ export class CursorUI {
 
   /** The last rows Cursor is rendering for the open chat — newer than the transcript file, which lags. */
   async liveRows(windowId: string, composerId: string) {
+    if (this.isAgentWindow(windowId)) return [];
     const page = this.page(windowId);
     return page.eval<Array<{ role: string; kind: string; text: string }>>(
       `(id) => {
@@ -551,6 +622,10 @@ export class CursorUI {
 
   async newChat(windowId: string) {
     const page = this.page(windowId);
+    if (this.isAgentWindow(windowId)) {
+      await glass.newChat(page, this.agentProject(windowId));
+      return page.eval<string | undefined>(glass.ACTIVE);
+    }
     const before = await page.eval<string | undefined>(`() => document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id") || undefined`);
     const ok = await page.clickWhere(`() => [...document.querySelectorAll(".agent-sidebar-cell")].find(c => /^New Agent/.test(c.innerText.trim()))`);
     if (!ok) throw new Error("Couldn't find New Agent in that window");
@@ -567,7 +642,7 @@ export class CursorUI {
     return page.eval<string | undefined>(`() => document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar [data-composer-id]")?.getAttribute("data-composer-id") || undefined`);
   }
 
-  private async sentChat(page: Page, draft: string | undefined): Promise<string | undefined> {
+  private async sentChat(page: Page, draft: string | undefined, agentWindow = false): Promise<string | undefined> {
     const hasMessages = (id: string) => {
       try {
         const r = cursorDb()
@@ -580,7 +655,7 @@ export class CursorUI {
     };
     for (let t = 0; t < 60; t++) {
       await sleep(100);
-      const id = await this.panelComposer(page).catch(() => undefined);
+      const id = await (agentWindow ? page.eval<string | undefined>(glass.ACTIVE) : this.panelComposer(page)).catch(() => undefined);
       if (id && hasMessages(id)) return id;
     }
     // Older builds keep the draft's id once it has a message, but the database can lag behind.
@@ -590,16 +665,23 @@ export class CursorUI {
   async send(windowId: string, chat: string | undefined, text: string, images: Array<{ data: string; mimeType?: string }> = []) {
     const started = Date.now();
     const page = this.page(windowId);
+    const agentWindow = this.isAgentWindow(windowId);
     let cid: string | undefined;
     let draft: string | undefined;
     if (chat) cid = await this.select(windowId, chat);
     else draft = await this.newChat(windowId);
     // Sending while the agent runs puts the message in Cursor's queue; report which entry it became
     // so the phone can track it by id instead of guessing from the text.
-    const busy = await page.eval<boolean>(`() => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .composer-button-area .codicon-debug-stop")].some(e => e.getBoundingClientRect().width > 0)`);
+    const busy = agentWindow
+      ? await glass.isBusy(page)
+      : await page.eval<boolean>(`() => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .composer-button-area .codicon-debug-stop")].some(e => e.getBoundingClientRect().width > 0)`);
     const queuedBefore = new Set(cid ? desktopQueue(cid).map((q) => q.id) : []);
-    const input = `() => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .aislash-editor-input")].find(e => e.getBoundingClientRect().width > 0)`;
-    if (!(await page.clickWhere(input))) throw new Error("The chat panel is closed in that window. Open it in Cursor (⌘L) and try again.");
+    const input = agentWindow
+      ? `() => ${glass.glassInput}`
+      : `() => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .aislash-editor-input")].find(e => e.getBoundingClientRect().width > 0)`;
+    if (!(await page.clickWhere(input))) {
+      throw new Error(agentWindow ? "Couldn't find the chat box in the Agents window." : "The chat panel is closed in that window. Open it in Cursor (⌘L) and try again.");
+    }
     await page.eval(`() => (${input})()?.focus()`);
     const before = await page.eval<string>(`() => document.activeElement?.innerText || ""`);
     if (before.trim()) {
@@ -611,16 +693,15 @@ export class CursorUI {
     for (const [i, img] of images.entries()) {
       const attached = await page.eval<boolean>(
         `async (b64, type, name) => {
-          const aux = document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar");
-          const input = [...aux.querySelectorAll(".aislash-editor-input")].find(e => e.getBoundingClientRect().width > 0);
+          const input = (${input})();
           if (!input) return false;
-          const count = () => aux.querySelectorAll(".context-pill-image").length;
+          const count = ${agentWindow ? glass.imageCount : `() => document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .context-pill-image").length`};
           const before = count();
           const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
           const dt = new DataTransfer();
           dt.items.add(new File([bytes], name, { type }));
           input.focus();
-          input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+          ${agentWindow ? glass.ATTACH : `input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));`}
           for (let t = 0; t < 40 && count() <= before; t++) await new Promise((r) => setTimeout(r, 100));
           return count() > before;
         }`,
@@ -647,8 +728,9 @@ export class CursorUI {
     }
     // A new agent starts as an empty draft; sending turns it into a different chat, so wait for
     // the panel to show one that holds the message instead of reporting the draft.
-    if (!cid) cid = await this.sentChat(page, draft);
+    if (!cid) cid = await this.sentChat(page, draft, agentWindow);
     log.info(`desktop send took ${Date.now() - started}ms${queued ? " (queued)" : ""}`);
+    if (!cid && agentWindow) cid = await page.eval<string | undefined>(glass.ACTIVE);
     return { ok: true, queued, composerId: cid ?? (await this.select(windowId, chat || (await this.selectedTitle(page)) || "").catch(() => undefined)) };
   }
 
@@ -659,6 +741,10 @@ export class CursorUI {
   async respond(windowId: string, chat: string, approve: boolean) {
     const page = this.page(windowId);
     await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) {
+      if (!(await glass.respond(page, approve))) throw Object.assign(new Error("Nothing is waiting for approval in that chat anymore"), { status: 409 });
+      return { ok: true };
+    }
     const ok = await page.clickWhere(
       `(approve) => {
         const aux = document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar") || document;
@@ -677,6 +763,7 @@ export class CursorUI {
   async answer(windowId: string, chat: string, answers: Array<{ index: number; option?: string; text?: string }>) {
     const page = this.page(windowId);
     await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) return glass.answer(page, answers);
     const Q = `(i) => [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .composer-questionnaire-toolbar-question")][i]`;
     if (!(await page.eval<boolean>(`() => !!(${Q})(0)`))) throw Object.assign(new Error("That question was already answered"), { status: 409 });
     for (const a of answers) {
@@ -730,16 +817,19 @@ export class CursorUI {
 
   /** Runs UI actions for one window one at a time, so two phone actions never interleave keystrokes. */
   locked<T>(windowId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(windowId) || Promise.resolve();
+    // Every project of an Agents window is the same Cursor window.
+    const key = windowId.split("~")[0];
+    const prev = this.locks.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
-    this.locks.set(windowId, next.catch(() => {}));
+    this.locks.set(key, next.catch(() => {}));
     return next;
   }
 
   /** Edits a queued message in place: Cursor loads it into the chat box, we replace the text and save. */
   async editQueued(windowId: string, chat: string, id: string, text: string) {
     const page = this.page(windowId);
-    await this.select(windowId, chat);
+    const cid = await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) return glass.editQueued(page, id, text, () => (cid ? desktopQueue(cid).find((q) => q.id === id)?.text : undefined));
     const L = `document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar .composer-toolbar-queue-item-list")`;
     const I = `[...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .aislash-editor-input")].find(e => e.getBoundingClientRect().width > 0)`;
     const item = `${L}?.querySelector('[data-queue-item-id="' + id + '"]')`;
@@ -795,6 +885,7 @@ export class CursorUI {
   async sendQueuedNow(windowId: string, chat: string, id: string) {
     const page = this.page(windowId);
     await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) return glass.sendQueuedNow(page, id);
     const L = `document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar .composer-toolbar-queue-item-list")`;
     const has = () => page.eval<boolean>(`(id) => !!${L}?.querySelector('[data-queue-item-id="' + id + '"]')`, id);
     if (!(await has())) throw Object.assign(new Error("That message isn't queued anymore"), { status: 409 });
@@ -832,6 +923,7 @@ export class CursorUI {
   async reorderQueued(windowId: string, chat: string, id: string, to: number) {
     const page = this.page(windowId);
     await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) return glass.reorderQueued(page, id, to);
     const order = await page.eval<string[] | string>(
       `async (id, to) => {
         const L = document.querySelector("#workbench\\\\.parts\\\\.auxiliarybar .composer-toolbar-queue-item-list");
@@ -869,6 +961,7 @@ export class CursorUI {
   async removeQueued(windowId: string, chat: string, id: string) {
     const page = this.page(windowId);
     await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) return glass.removeQueued(page, id);
     const ok = await page.eval<boolean>(
       `async (id) => {
         const it = document.querySelector('#workbench\\\\.parts\\\\.auxiliarybar .composer-toolbar-queue-item[data-queue-item-id="' + id + '"]');
@@ -891,7 +984,12 @@ export class CursorUI {
 
   async stopChat(windowId: string, chat: string) {
     const page = this.page(windowId);
-    await this.select(windowId, chat);
+    const cid = await this.select(windowId, chat);
+    if (this.isAgentWindow(windowId)) {
+      const stopped = await glass.stop(page, cid);
+      this.nudge();
+      return stopped ? { ok: true } : { ok: true, idle: true };
+    }
     const click = () =>
       page.clickWhere(`() => {
       const s = [...document.querySelectorAll("#workbench\\\\.parts\\\\.auxiliarybar .composer-button-area .codicon-debug-stop")].find(e => e.getBoundingClientRect().width > 0);
