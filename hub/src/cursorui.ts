@@ -296,8 +296,19 @@ const READ_STATE = `() => {
 }`;
 
 function workspaceOf(title: string) {
-  const name = title.includes(" — ") ? title.split(" — ").pop()! : title;
-  return name.replace(/\s*\(Workspace\)\s*$/, "").trim();
+  const name = (title.includes(" — ") ? title.split(" — ").pop()! : title).replace(/\s*\(Workspace\)\s*$/, "").trim();
+  return worktreeRepo(name) ?? name;
+}
+
+/** An IDE window on one of Cursor's worktrees is titled after the worktree; file it under the repo. */
+function worktreeRepo(name: string): string | undefined {
+  const dir = path.join(HOME, ".cursor", "worktrees");
+  try {
+    for (const repo of fs.readdirSync(dir)) {
+      if (fs.existsSync(path.join(dir, repo, name))) return path.basename(repoRoot(path.join(dir, repo, name))) || repo;
+    }
+  } catch {}
+  return undefined;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -421,7 +432,7 @@ export class CursorUI {
       page.captureServices().then((ok) => ok && this.nudge());
       return [];
     }
-    const groups = g.groups
+    const groups = withWorktreesMerged(g.groups)
       .filter((x) => !taken.has(x.name.toLowerCase()))
       .sort((a, b) => b.at - a.at);
     return groups.map((x) => {
@@ -1451,6 +1462,62 @@ export function orphanSubagents(composerId: string, items: Item[], subs: Subagen
       kind: "tool" as const,
       tool: { name: "task", status: s.status === "running" ? "running" : "completed", args: { description: s.name }, meta: { subagentId: s.id } },
     }));
+}
+
+const repoRoots = new Map<string, string>();
+
+/** The main checkout a git worktree belongs to, or the folder itself. */
+function repoRoot(dir: string): string {
+  if (!dir) return dir;
+  let root = repoRoots.get(dir);
+  if (root !== undefined) return root;
+  root = dir;
+  try {
+    const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, ".git"), "utf8"));
+    const gitdir = m && path.resolve(dir, m[1].trim());
+    const i = gitdir ? gitdir.lastIndexOf(`${path.sep}.git${path.sep}worktrees${path.sep}`) : -1;
+    if (gitdir && i > 0) root = gitdir.slice(0, i);
+  } catch {}
+  repoRoots.set(dir, root);
+  return root;
+}
+
+/**
+ * Cursor's sidebar files chats run in a worktree under the repo they came from, so merge each
+ * worktree's group into its repo's. Worktrees Cursor already removed are matched by repo name.
+ */
+function withWorktreesMerged(groups: glass.GlassGroup[]): glass.GlassGroup[] {
+  const byPath = new Map<string, glass.GlassGroup>();
+  const pending: Array<[string, glass.GlassGroup]> = [];
+  for (const g of groups) {
+    const root = repoRoot(g.path);
+    const gone = root === g.path && /[\\/]\.cursor[\\/]worktrees[\\/]([^\\/]+)[\\/]/.exec(g.path + path.sep);
+    if (gone) pending.push([gone[1], g]);
+    else merge(byPath, root, g);
+  }
+  for (const [repo, g] of pending) {
+    const home = [...byPath.keys()].find((p) => path.basename(p) === repo);
+    merge(byPath, home ?? path.join(path.dirname(path.dirname(g.path)), repo), g);
+  }
+  return [...byPath.values()];
+}
+
+function merge(byPath: Map<string, glass.GlassGroup>, root: string, g: glass.GlassGroup) {
+  const into = byPath.get(root);
+  if (!into) {
+    byPath.set(root, root === g.path ? g : { ...g, path: root, name: path.basename(root) });
+    return;
+  }
+  const seen = new Set(into.chats.map((c) => c.title));
+  for (const c of g.chats) {
+    let title = c.title;
+    for (let n = 2; seen.has(title); n++) title = `${c.title} (${n})`;
+    seen.add(title);
+    into.chats.push({ ...c, title });
+  }
+  into.chats.sort((a, b) => b.updatedAt - a.updatedAt);
+  into.archived = [...into.archived, ...g.archived].slice(0, 40);
+  into.at = Math.max(into.at, g.at);
 }
 
 function hash(s: string) {
