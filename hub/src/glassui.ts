@@ -14,13 +14,15 @@ export const IS_GLASS = `() => !document.querySelector("#workbench\\\\.parts\\\\
 
 /** Parks the Agents window's own services on `window.__helmGlass`. Needs `window.__helmSvc`. */
 const SERVICES = `(() => {
-  if (window.__helmGlass) return window.__helmGlass;
+  if (window.__helmGlass?.order) return window.__helmGlass;
   const is = window.__helmSvc?.instantiationService;
   if (!is) return undefined;
   const get = (name) => { for (let c = is; c; c = c._parent) for (const [k, v] of c._services._entries) if (String(k) === name) return v; };
-  const active = get("glassActiveAgentService"), commands = get("commandService");
+  const active = get("glassActiveAgentService"), commands = get("commandService"), order = get("glassSidebarAgentOrderService");
   if (!active?.getActiveAgentId || !commands?.executeCommand) return undefined;
-  return (window.__helmGlass = { active, commands });
+  // Cursor only loads its most recent chat headers; the sidebar lists the rest from elsewhere.
+  try { window.__helmSvc.composerDataService.ensureAllComposerHeadersLoaded?.(); } catch {}
+  return (window.__helmGlass = { active, commands, order });
 })()`;
 
 /** Where the open chat's input, approvals, queue and question card live. */
@@ -53,17 +55,22 @@ export const READ_GLASS = `() => {
   const now = Date.now();
   const age = (t) => { const x = (now - t) / 1000; return !t ? "" : x < 60 ? "now" : x < 3600 ? Math.floor(x / 60) + "m" : x < 86400 ? Math.floor(x / 3600) + "h" : x < 604800 ? Math.floor(x / 86400) + "d" : Math.floor(x / 604800) + "w"; };
   const stop = [...document.querySelectorAll("button[aria-label='Stop generation']")].find(visible);
+  let shown;
+  try { const ids = g.order?.getVisibleAgentIds?.(); if (Array.isArray(ids) && ids.length) shown = new Set(ids); } catch {}
   const heads = (s.composerDataService.allComposersData.allComposers || [])
-    .filter(h => h && h.type === "head" && !h.isBestOfNSubcomposer && !h.subagentInfo && (h.name || "").trim())
+    .filter(h => h && h.type === "head" && !h.isBestOfNSubcomposer && !h.subagentInfo && (h.name || "").trim() && (h.isArchived || !shown || shown.has(h.composerId)))
     .sort((a, b) => (b.lastUpdatedAt || b.createdAt || 0) - (a.lastUpdatedAt || a.createdAt || 0));
   const groups = new Map();
   for (const h of heads) {
     const path = h.workspaceIdentifier?.uri?.fsPath || "";
     let grp = groups.get(path);
     if (!grp) groups.set(path, (grp = { path, name: path ? path.split("/").filter(Boolean).pop() : "No folder", at: 0, chats: [], archived: [], seen: new Set() }));
-    const title = h.name.trim(), at = h.lastUpdatedAt || h.createdAt || 0;
+    let title = h.name.trim();
+    const at = h.lastUpdatedAt || h.createdAt || 0;
     if (h.isArchived) { if (grp.archived.length < 40) grp.archived.push({ title, composerId: h.composerId, age: age(at) }); continue; }
-    if (grp.seen.has(title) || grp.chats.length >= 80) continue;
+    if (grp.chats.length >= 400) continue;
+    // The phone tells chats apart by title, so number repeats like Finder does.
+    for (let n = 2; grp.seen.has(title); n++) title = h.name.trim() + " (" + n + ")";
     grp.seen.add(title);
     grp.at = Math.max(grp.at, at);
     const running = h.composerId === active ? !!stop : !!h.unfinishedRunAt && now - at < 15 * 60000;
@@ -104,16 +111,23 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Opens a chat and waits until the window shows it. */
 export async function openChat(page: GlassPage, id: string): Promise<boolean> {
   if ((await page.eval<string | undefined>(ACTIVE)) === id) return true;
-  const ok = await page.eval<boolean>(`(id) => { const g = ${SERVICES}; if (!g) return false; g.active.setActiveAgentId(id); return true; }`, id);
-  if (!ok) return false;
-  for (let i = 0; i < 30; i++) {
-    await sleep(100);
-    if ((await page.eval<string | undefined>(ACTIVE)) === id) {
-      await sleep(250);
-      return true;
-    }
-  }
-  return false;
+  // Setting the active id directly drops chats Cursor hasn't loaded onto a blank new chat. Chats
+  // older than the Agents window still fail (after ~15s), so put the previous chat back then.
+  const r = await page.evalFor<"ok" | "failed" | "unavailable">(
+    25000,
+    `async (id) => {
+      const g = ${SERVICES};
+      if (!g) return "unavailable";
+      const back = g.active.getActiveAgentId();
+      await Promise.race([g.commands.executeCommand("glass.openAgentById", id).catch(() => {}), new Promise((r) => setTimeout(r, 20000))]);
+      if (g.active.getActiveAgentId() === id) return "ok";
+      if (back) g.commands.executeCommand("glass.openAgentById", back).catch(() => {});
+      return "failed";
+    }`,
+    id,
+  );
+  if (r === "ok") await sleep(250);
+  return r === "ok";
 }
 
 /** The chat called `title` in project `path`, preferring one that isn't archived. */

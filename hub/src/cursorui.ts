@@ -423,8 +423,7 @@ export class CursorUI {
     }
     const groups = g.groups
       .filter((x) => !taken.has(x.name.toLowerCase()))
-      .sort((a, b) => b.at - a.at)
-      .filter((x, i) => i < 30 || x.chats.some((c) => c.selected));
+      .sort((a, b) => b.at - a.at);
     return groups.map((x) => {
       const id = `${targetId}~${hash(x.path || "none")}`;
       this.agentProjects.set(id, x.path);
@@ -491,7 +490,9 @@ export class CursorUI {
     if (this.isAgentWindow(windowId)) {
       const id = this.composerIds.get(`${windowId}\n${title}`) || (await glass.findChat(page, this.agentProject(windowId), title));
       if (!id) throw Object.assign(new Error(`No chat called "${title}" in that project`), { status: 404 });
-      if (!(await glass.openChat(page, id))) throw new Error("The Agents window didn't open that chat");
+      if (!(await glass.openChat(page, id))) {
+        throw Object.assign(new Error("Cursor's Agents window can't open this chat. It's likely from before the Agents window existed; open it in an IDE window to keep going."), { status: 409 });
+      }
       return id;
     }
     const cell = `(title) => [...document.querySelectorAll(".agent-sidebar-cell[data-has-hover-actions]")].find(c => c.querySelector(".agent-sidebar-cell-text")?.textContent?.trim() === title)`;
@@ -556,7 +557,7 @@ export class CursorUI {
           const next = all().filter(c => c.composerId !== id && c.type === "head" && !c.isArchived && !c.isBestOfNSubcomposer && !c.subagentInfo && (c.name || "").trim())
             .sort((a, b) => (b.lastUpdatedAt || 0) - (a.lastUpdatedAt || 0))[0];
           try {
-            if (g) await (next ? g.active.setActiveAgentId(next.composerId) : g.commands.executeCommand("glass.newAgent"));
+            if (g) await (next ? g.commands.executeCommand("glass.openAgentById", next.composerId) : g.commands.executeCommand("glass.newAgent"));
             else await (next ? s.agentLayoutService.openComposer({ type: "local", id: next.composerId }) : s.agentLayoutService.createNewComposer({ source: "sidebar" }));
           } catch {}
           return true;
