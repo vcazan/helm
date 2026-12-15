@@ -742,7 +742,7 @@ export class CursorUI {
       await page.call("Input.insertText", { text });
       await sleep(120);
       const typed = await page.eval<string>(`() => document.activeElement?.innerText || ""`);
-      if (!typed.includes(text.slice(0, 20).trim())) throw new Error("Cursor didn't accept the text. Is the chat input visible?");
+      if (!glass.squash(typed).includes(glass.squash(text).slice(0, 20))) throw new Error("Cursor didn't accept the text. Is the chat input visible?");
     }
     await page.call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
     await page.call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });

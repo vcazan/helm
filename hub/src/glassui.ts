@@ -215,6 +215,9 @@ export async function sentChat(page: GlassPage, known: string[], text: string): 
 
 export const glassInput = INPUT;
 
+/** Text to compare with a chat box's innerText, which reads each typed line break back as a blank line. */
+export const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+
 export const isBusy = (page: GlassPage) =>
   page.eval<boolean>(`() => [...document.querySelectorAll("button[aria-label='Stop generation']")].some(e => e.getBoundingClientRect().width > 0)`);
 
@@ -339,7 +342,7 @@ export async function editQueued(page: GlassPage, id: string, text: string, queu
   for (let t = 0; t < 20 && !loaded; t++) {
     await sleep(100);
     const now = (await page.eval<string>(`() => (${INPUT})?.innerText || ""`)).trim();
-    loaded = !!now && (!original || now === original.trim());
+    loaded = !!now && (!original || squash(now) === squash(original));
   }
   if (!loaded) {
     await key("Escape", "Escape", 27);
@@ -349,7 +352,7 @@ export async function editQueued(page: GlassPage, id: string, text: string, queu
   await key("a", "KeyA", 65, 4);
   await page.call("Input.insertText", { text });
   await sleep(120);
-  if ((await page.eval<string>(`() => (${INPUT})?.innerText || ""`)).trim() !== text.trim()) {
+  if (squash(await page.eval<string>(`() => (${INPUT})?.innerText || ""`)) !== squash(text)) {
     await key("Escape", "Escape", 27);
     throw new Error("Cursor didn't take the new text");
   }
