@@ -73,6 +73,7 @@ export const READ_GLASS = `() => {
       archived: !!(val(a?.isArchived) ?? h?.isArchived),
       at: val(a?.lastUpdatedAt) || h?.lastUpdatedAt || a?.createdAt || h?.createdAt || 0,
       unfinished: a?.unfinishedRunAt ?? h?.unfinishedRunAt,
+      agentStatus: val(a?.status),
       blocking: !!(val(a?.hasPendingInteraction) || val(a?.status) === "needs_attention" || h?.hasBlockingPendingActions),
       unread: !!(val(a?.hasUnreadMessages) ?? h?.hasUnreadMessages),
     };
@@ -94,7 +95,8 @@ export const READ_GLASS = `() => {
     for (let n = 2; grp.seen.has(title); n++) title = r.name + " (" + n + ")";
     grp.seen.add(title);
     grp.at = Math.max(grp.at, r.at);
-    const running = r.id === active ? !!stop : !!r.unfinished && now - r.at < 15 * 60000;
+    // An agent record's lastUpdatedAt stays at its run's start, so only its status tells a long run apart.
+    const running = r.agentStatus ? r.agentStatus === "in_progress" : r.id === active ? !!stop : !!r.unfinished && now - r.at < 15 * 60000;
     const status = r.blocking ? "attention" : running ? "working" : r.unread && now - r.at < 86400000 ? "done" : "idle";
     grp.chats.push({ title, age: age(r.at), status, selected: r.id === active, composerId: r.id, updatedAt: r.at });
   }
