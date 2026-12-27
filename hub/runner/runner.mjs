@@ -79,7 +79,10 @@ async function ensureAgent(id) {
 
 async function runSend(id, text, images, model, mode) {
   const a = await ensureAgent(id);
-  if (a.run) throw new Error("agent is busy");
+  if (a.run) {
+    out({ t: "busy", id, runId: a.run.id });
+    return;
+  }
   const message = images && images.length ? { text, images } : text;
   const run = await a.agent.send(message, {
     model: model ? { id: model } : undefined,

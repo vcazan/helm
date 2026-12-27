@@ -412,19 +412,45 @@ export class AgentManager {
       this.handleTool(r, id, m.callId, m.name, m.args || {});
       return;
     }
-    const live = this.live.get(id);
+    let live = this.live.get(id);
+    if (!live && (m.t === "event" || m.t === "delta") && store.agent(id)) live = this.adoptRun(id);
     if (!live) return;
     switch (m.t) {
       case "run_start":
         live.runId = m.runId;
         return;
+      case "busy":
+        return this.onBusy(id, live, m.runId);
       case "delta":
         return this.onDelta(id, live, m);
       case "event":
         return this.onEvent(id, live, m.ev);
       case "run_end":
+        if (m.runId && live.runId && m.runId !== live.runId) return;
         return this.finishRun(id, m.status, m.error, m.result);
     }
+  }
+
+  /** The runner is still working on a run the hub stopped tracking; follow it again so the phone sees it. */
+  private adoptRun(id: string, runId?: string): Live {
+    const live: Live = { tools: new Map(), texts: [], runId };
+    this.live.set(id, live);
+    store.addItem(id, { kind: "system", text: "Still working on the previous message. Showing it live again." });
+    store.updateAgent(id, { status: "running", statusDetail: undefined });
+    return live;
+  }
+
+  /** A send reached the runner while its last run was still going: requeue the message and follow that run. */
+  private onBusy(id: string, live: Live, runId: string) {
+    const entry = live.entry;
+    if (entry) {
+      const q = this.queues.get(id) || [];
+      q.unshift({ ...entry, userText: undefined });
+      this.queues.set(id, q);
+    }
+    this.live.delete(id);
+    this.adoptRun(id, runId);
+    this.syncQueue(id);
   }
 
   private onDelta(id: string, live: Live, m: any) {
@@ -827,12 +853,18 @@ export class AgentManager {
       this.pump(agentId);
       return { ok: true };
     }
+    await this.stopLive(agentId, a);
+    return { ok: true };
+  }
+
+  /** Cancels the current run, force-finishing it if the runner doesn't confirm. Only ever finishes that same run. */
+  private async stopLive(agentId: string, a: Agent) {
+    const live = this.live.get(agentId);
     const r = this.toolRunner.get(agentId) || this.runnerFor(a);
     try {
       await r?.send({ t: "cancel", id: agentId });
     } catch {}
-    setTimeout(() => this.live.has(agentId) && this.finishRun(agentId, "cancelled"), 8000);
-    return { ok: true };
+    setTimeout(() => this.live.get(agentId) === live && this.finishRun(agentId, "cancelled"), 8000);
   }
 
   async cancel(agentId: string) {
@@ -844,11 +876,7 @@ export class AgentManager {
       store.updateAgent(agentId, { status: a.status === "error" ? "error" : "idle" });
       return;
     }
-    const r = this.toolRunner.get(agentId) || this.runnerFor(a);
-    try {
-      await r?.send({ t: "cancel", id: agentId });
-    } catch {}
-    setTimeout(() => this.live.has(agentId) && this.finishRun(agentId, "cancelled"), 8000);
+    await this.stopLive(agentId, a);
   }
 
   async remove(agentId: string) {
